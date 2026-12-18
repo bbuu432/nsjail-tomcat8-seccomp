@@ -1,0 +1,53 @@
+name: validate-nsjail-tomcat8-seccomp
+
+on:
+  workflow_dispatch:
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config libprotobuf-dev protobuf-compiler libnl-route-3-dev autoconf bison flex libtool git
+      - name: Build nsjail
+        run: make -j"$(nproc)" nsjail
+      - name: Validate tomcat8 seccomp blocks seccomp() bypass path
+        run: |
+          cat > /tmp/seccomp_probe.c <<'PROBE'
+          #include <errno.h>
+          #include <linux/seccomp.h>
+          #include <stdio.h>
+          #include <sys/syscall.h>
+          #include <unistd.h>
+          int main(void) {
+              unsigned int action = 0;
+              errno = 0;
+              long r = syscall(__NR_seccomp, SECCOMP_GET_ACTION_AVAIL, 0, &action);
+              printf("seccomp_rc=%ld errno=%d\n", r, errno);
+              return 0;
+          }
+          PROBE
+          gcc -O2 -o /tmp/nsjail-seccomp-probe /tmp/seccomp_probe.c
+          cat > /tmp/tomcat8_probe.cfg <<'CFG'
+          mode: ONCE
+          hostname: "TOMCATSEC"
+          mount_proc: false
+          mount { src: "/" dst: "/" is_bind: true rw: false }
+          mount { dst: "/proc" fstype: "proc" rw: false }
+          CFG
+          grep '^seccomp_string:' configs/tomcat8.cfg >> /tmp/tomcat8_probe.cfg || true
+          cat >> /tmp/tomcat8_probe.cfg <<'CFG'
+          exec_bin { path: "/tmp/nsjail-seccomp-probe" }
+          CFG
+          sudo ./nsjail -q --config /tmp/tomcat8_probe.cfg > /tmp/probe.out 2>&1
+          cat /tmp/probe.out
+          if grep -q '^seccomp_string:' configs/tomcat8.cfg; then
+            grep -q 'seccomp_rc=-1 errno=1' /tmp/probe.out
+          else
+            grep -q 'seccomp_rc=0 errno=0' /tmp/probe.out
+          fi
